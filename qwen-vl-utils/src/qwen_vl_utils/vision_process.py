@@ -532,3 +532,137 @@ def process_vision_info(
     if return_video_kwargs:
         return image_inputs, video_inputs, video_kwargs
     return image_inputs, video_inputs
+
+def fetch_audio(
+    ele: dict | tuple[np.ndarray, int] | np.ndarray,
+    input_sampling_rate: int = 16_000,
+    target_sampling_rate: int = 16_000,
+) -> tuple[np.ndarray, int]:
+    """Decode audio, convert it to mono at the target rate, and return waveform and rate."""
+
+    if isinstance(ele, tuple):
+        array, sr = ele
+
+    elif isinstance(ele, np.ndarray):
+        # A bare array has no rate metadata, so assume input_sampling_rate.
+        array, sr = ele, input_sampling_rate
+
+    elif isinstance(ele, dict) and "audio" in ele:
+        audio = ele["audio"]
+        sr = ele.get("sampling_rate", ele.get("sr", input_sampling_rate))
+
+        # Hugging Face audio values may contain both encoded bytes and a path.
+        if isinstance(audio, dict):
+            sr = audio.get("sampling_rate", audio.get("sr", sr))
+            if audio.get("bytes") is not None:
+                audio = audio["bytes"]
+            elif audio.get("path") is not None:
+                audio = audio["path"]
+            else:
+                raise ValueError("Audio dictionary contains neither bytes nor a path.")
+
+        if isinstance(audio, np.ndarray):
+            array = audio
+
+        elif isinstance(audio, bytes):
+            array, sr = sf.read(BytesIO(audio), dtype="float32")
+
+        elif isinstance(audio, str):
+            if audio.startswith(("http://", "https://")):
+                response = requests.get(audio, timeout=30)
+                response.raise_for_status()
+                array, sr = sf.read(BytesIO(response.content), dtype="float32")
+
+            elif audio.startswith("data:audio"):
+                header, payload = audio.split(",", 1)
+                raw_bytes = (
+                    base64.b64decode(payload)
+                    if ";base64" in header
+                    else unquote_to_bytes(payload)
+                )
+                array, sr = sf.read(BytesIO(raw_bytes), dtype="float32")
+
+            elif audio.startswith("file://"):
+                path = unquote_to_bytes(urlparse(audio).path).decode()
+                array, sr = sf.read(path, dtype="float32")
+
+            else:
+                array, sr = sf.read(audio, dtype="float32")
+
+        else:
+            raise TypeError(f"Unsupported audio value: {type(audio).__name__}")
+
+    else:
+        raise TypeError(
+            "Expected an audio content dict, a (waveform, rate) tuple, "
+            "or a NumPy array."
+        )
+
+    array = np.asarray(array, dtype=np.float32)
+
+    # soundfile reads multichannel audio as [samples, channels].
+    if array.ndim == 2:
+        array = array.mean(axis=1, dtype=np.float32)
+    elif array.ndim != 1:
+        raise ValueError(
+            f"Expected 1D mono or 2D multichannel audio; got shape {array.shape}"
+        )
+
+    sr = int(sr)
+    target_sampling_rate = int(target_sampling_rate)
+
+    if sr <= 0 or target_sampling_rate <= 0:
+        raise ValueError("Sample rates must be positive.")
+
+    if sr != target_sampling_rate:
+        array = librosa.resample(
+            array,
+            orig_sr=sr,
+            target_sr=target_sampling_rate,
+        )
+        array = np.asarray(array, dtype=np.float32)
+
+    return array, target_sampling_rate
+
+
+def extract_audio_info(
+    conversations: list[dict] | list[list[dict]],
+) -> list[dict]:
+    """Collect audio content items from one conversation or a batch."""
+
+    if not conversations:
+        return []
+
+    # A list of message dicts is one conversation; wrap it as a batch of one.
+    if isinstance(conversations[0], dict):
+        conversations = [conversations]
+
+    audio_infos = []
+
+    for conversation in conversations:
+        for message in conversation:
+            content = message.get("content")
+
+            if not isinstance(content, list):
+                continue
+
+            for ele in content:
+                if isinstance(ele, dict) and (
+                    ele.get("type") == "audio" or "audio" in ele
+                ):
+                    audio_infos.append(ele)
+
+    return audio_infos
+
+
+def process_audio_info(
+    conversations: list[dict] | list[list[dict]],
+) -> list[tuple[np.ndarray, int]] | None:
+    """Load each audio item; return waveform-rate pairs, or None if there are none."""
+
+    audio_infos = extract_audio_info(conversations)
+
+    if not audio_infos:
+        return None
+
+    return [fetch_audio(audio_info) for audio_info in audio_infos]
