@@ -19,6 +19,7 @@ from PIL import Image
 import numpy as np
 from torchvision import io, transforms
 from torchvision.transforms import InterpolationMode
+import soundfile as sf
 
 
 MAX_RATIO = 200
